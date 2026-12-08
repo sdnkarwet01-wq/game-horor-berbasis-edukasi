@@ -1,0 +1,6 @@
+{
+  "name": "Misteri Sekolah Terkutuk",
+  "description": "Game horor edukasi bertahan hidup 3D berlatar sekolah malam hari dengan teka-teki matematika, AI monster, dan eksplorasi kampus.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
