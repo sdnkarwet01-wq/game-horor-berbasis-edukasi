@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { HumanoidSkeleton } from './HumanoidSkeletonRig';
+import { loadNormalizedGLB } from './ModelLoader';
 import { NavGrid } from './SchoolEnvironment';
 import { MONSTER_SPAWN } from './SchoolLayout';
 import { MonsterBehaviorState } from './types';
@@ -25,6 +27,13 @@ export class MonsterAI {
   public yaw = 0;
   public manifested = false;
 
+  private readonly fallbackGroup = new THREE.Group();
+  private readonly glbPivot = new THREE.Group();
+  private skeleton: HumanoidSkeleton | null = null;
+  private pelvisRestY = 0.954;
+  private hasGlbModel = false;
+  private disposed = false;
+
   private readonly spine = new THREE.Group();
   private readonly head = new THREE.Group();
   private readonly lArm = new THREE.Group();
@@ -44,6 +53,9 @@ export class MonsterAI {
   private stridePhase = 0;
   private hauntTimer = 0;
   private persistentHaunt = false;
+  private velX = 0;
+  private velZ = 0;
+  private chaseBlend = 0;
 
   private readonly raycaster = new THREE.Raycaster();
   private readonly _eyePos = new THREE.Vector3();
@@ -73,9 +85,13 @@ export class MonsterAI {
       return mesh;
     };
 
-    // Tall gaunt torso (2.28m silhouette)
+    this.root.add(this.fallbackGroup);
+    this.glbPivot.visible = false;
+    this.root.add(this.glbPivot);
+
+    // Tall gaunt torso fallback (2.28m silhouette)
     this.spine.position.set(0, 1.18, 0);
-    this.root.add(this.spine);
+    this.fallbackGroup.add(this.spine);
 
     const torso = makeMesh(new THREE.CylinderGeometry(0.18, 0.11, 0.72, 10), matBody);
     torso.position.y = 0.36;
@@ -116,7 +132,7 @@ export class MonsterAI {
     // Gaunt stalking legs
     const buildLeg = (leg: THREE.Group, x: number) => {
       leg.position.set(x, 1.12, 0);
-      this.root.add(leg);
+      this.fallbackGroup.add(leg);
       const limb = makeMesh(new THREE.CylinderGeometry(0.055, 0.032, 1.12, 8), matBody);
       limb.position.y = -0.56;
       leg.add(limb);
@@ -124,13 +140,46 @@ export class MonsterAI {
     buildLeg(this.lLeg, -0.13);
     buildLeg(this.rLeg, 0.13);
 
-    this.auraLight = new THREE.PointLight(0xaa1a14, 1.15, 7.5, 2.0);
-    this.auraLight.position.set(0, 1.85, -0.15);
+    this.auraLight = new THREE.PointLight(0xaa1a14, 1.25, 8.5, 1.9);
+    this.auraLight.position.set(0, 1.65, -0.45);
     this.root.add(this.auraLight);
 
     this.root.position.copy(this.position);
     this.root.visible = false;
     scene.add(this.root);
+
+    // Load custom GitHub ghost GLB model with true Bone Skeleton & anatomical clavicle drape
+    void loadNormalizedGLB('/assets/models/ghost.glb', {
+      targetHeight: 2.12,
+      faceNegZ: true,
+      castShadow: !isSoftwareGl,
+      receiveShadow: true,
+      envMapIntensity: 0.95,
+      skeletonRig: {
+        cacheKey: 'ghost_skel_v2',
+        hasSeparateHeadBone: true,
+        isGhostTPose: true,
+        legSplitX: 0,
+      },
+    })
+      .then((loaded) => {
+        if (this.disposed) {
+          loaded.disposables.forEach((d) => d.dispose());
+          return;
+        }
+        this.disposables.push(...loaded.disposables);
+        this.glbPivot.add(loaded.group);
+        this.glbPivot.visible = true;
+        this.fallbackGroup.visible = false;
+        if (loaded.skeleton) {
+          this.skeleton = loaded.skeleton;
+          this.pelvisRestY = loaded.skeleton.pelvis.position.y;
+        }
+        this.hasGlbModel = true;
+      })
+      .catch((err) => {
+        console.warn('Gagal memuat model hantu GLB, menggunakan rig cadangan:', err);
+      });
   }
 
   public reset(): void {
@@ -145,6 +194,9 @@ export class MonsterAI {
     this.waypointIdx = 0;
     this.stateTimer = 0;
     this.attackCooldown = 0;
+    this.velX = 0;
+    this.velZ = 0;
+    this.chaseBlend = 0;
     this.root.position.copy(this.position);
   }
 
@@ -176,6 +228,9 @@ export class MonsterAI {
     this.path = [];
     this.pathIndex = 0;
     this.repathTimer = 0;
+    this.velX = 0;
+    this.velZ = 0;
+    this.chaseBlend = 0;
 
     if (investigatePlayer) {
       this.state = 'investigate';
@@ -193,6 +248,9 @@ export class MonsterAI {
     this.state = 'patrol';
     this.persistentHaunt = false;
     this.hauntTimer = 0;
+    this.velX = 0;
+    this.velZ = 0;
+    this.chaseBlend = 0;
     this.path = [];
   }
 
@@ -288,35 +346,47 @@ export class MonsterAI {
       this.pathIndex = 0;
     }
 
-    // Follow path
+    // Follow path with smooth velocity damping & corner look-ahead
     let moveSpeed = 2.25;
     if (this.state === 'investigate' || this.state === 'search') moveSpeed = 3.1;
     if (this.state === 'chase') moveSpeed = 4.65;
     if (this.state === 'attack') moveSpeed = 5.2;
-    if (this.attackCooldown > 1.8) moveSpeed = 1.2; // brief recovery stagger after striking
+    if (this.attackCooldown > 1.8) moveSpeed = 1.2;
 
-    let actualSpeed = 0;
     const waypoint = this.path[this.pathIndex] ?? { x: this.targetPos.x, z: this.targetPos.z };
-    const dx = waypoint.x - this.position.x;
-    const dz = waypoint.z - this.position.z;
-    const wpDist = Math.hypot(dx, dz);
+    let dx = waypoint.x - this.position.x;
+    let dz = waypoint.z - this.position.z;
+    let wpDist = Math.hypot(dx, dz);
 
-    if (wpDist < 0.7 && this.pathIndex < this.path.length - 1) {
+    if (wpDist < 1.05 && this.pathIndex < this.path.length - 1) {
       this.pathIndex++;
-    } else if (wpDist > 0.2) {
-      const nx = dx / wpDist;
-      const nz = dz / wpDist;
-      this.position.x += nx * moveSpeed * dt;
-      this.position.z += nz * moveSpeed * dt;
-      actualSpeed = moveSpeed;
+      const nextWp = this.path[this.pathIndex];
+      dx = nextWp.x - this.position.x;
+      dz = nextWp.z - this.position.z;
+      wpDist = Math.hypot(dx, dz);
+    }
 
-      const targetYaw = Math.atan2(-nx, -nz);
+    let desiredVx = 0;
+    let desiredVz = 0;
+    if (wpDist > 0.22) {
+      desiredVx = (dx / wpDist) * moveSpeed;
+      desiredVz = (dz / wpDist) * moveSpeed;
+    } else if (this.state === 'patrol') {
+      this.pickNextPatrolWaypoint();
+    }
+
+    this.velX = THREE.MathUtils.damp(this.velX, desiredVx, 7.5, dt);
+    this.velZ = THREE.MathUtils.damp(this.velZ, desiredVz, 7.5, dt);
+    this.position.x += this.velX * dt;
+    this.position.z += this.velZ * dt;
+    const actualSpeed = Math.hypot(this.velX, this.velZ);
+
+    if (actualSpeed > 0.2) {
+      const targetYaw = Math.atan2(-this.velX, -this.velZ);
       let diff = targetYaw - this.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      this.yaw += diff * Math.min(1, 8 * dt);
-    } else if (this.state === 'patrol') {
-      this.pickNextPatrolWaypoint();
+      this.yaw += diff * (1 - Math.exp(-6.5 * dt));
     }
 
     // Footstep sound trigger
@@ -328,19 +398,77 @@ export class MonsterAI {
       }
     }
 
-    // Procedural eerie animation
+    // Smooth eerie GPU & root animation
     this.stridePhase += (actualSpeed / 1.15) * Math.PI * dt;
     const s = Math.sin(this.stridePhase);
-    this.lLeg.rotation.x = s * 0.55;
-    this.rLeg.rotation.x = -s * 0.55;
+    const c = Math.cos(this.stridePhase);
+    const isChasing = this.state === 'chase' || this.state === 'attack';
+    this.chaseBlend = THREE.MathUtils.damp(this.chaseBlend, isChasing ? 1 : 0, 7, dt);
 
-    const lungeReach = this.state === 'chase' || this.state === 'attack' ? 1.15 : 0.25;
-    this.lArm.rotation.x = lungeReach - s * 0.35;
-    this.rArm.rotation.x = lungeReach + s * 0.35;
-    this.spine.rotation.x = this.state === 'chase' ? 0.32 : 0.14;
-    this.head.rotation.z = Math.sin(elapsed * 11) * 0.14 + (this.state === 'chase' ? 0.2 : 0);
-    this.head.rotation.y = Math.sin(elapsed * 4.5) * 0.16;
-    this.auraLight.intensity = this.state === 'chase' ? 2.1 : 1.0;
+    if (this.hasGlbModel && this.skeleton) {
+      const sk = this.skeleton;
+      const dampA = (cur: number, tgt: number, k = 9) => THREE.MathUtils.damp(cur, tgt, k, dt);
+      const speedNorm = THREE.MathUtils.clamp(actualSpeed / 4.2, 0, 1);
+
+      // Continuous supernatural levitation & smooth glide sway (no broken/twitching bones)
+      const hoverY = 0.08 + Math.sin(elapsed * 1.85) * 0.055 + Math.cos(elapsed * 0.9) * 0.015;
+      sk.pelvis.position.y = dampA(sk.pelvis.position.y, this.pelvisRestY + hoverY, 8);
+      sk.pelvis.rotation.z = dampA(sk.pelvis.rotation.z, s * (0.03 * speedNorm) + Math.sin(elapsed * 1.1) * 0.025, 8);
+      sk.pelvis.rotation.y = dampA(sk.pelvis.rotation.y, s * 0.04 * speedNorm, 8);
+
+      // Eerie spine forward hunch & harmonious shoulder sway
+      sk.spine.rotation.x = dampA(sk.spine.rotation.x, -(0.07 + 0.1 * this.chaseBlend), 7);
+      sk.spine.rotation.y = dampA(sk.spine.rotation.y, -s * 0.05 * speedNorm, 8);
+      sk.spine.rotation.z = dampA(sk.spine.rotation.z, Math.cos(elapsed * 1.35) * 0.035, 7);
+
+      // Rigid skull head tilt (subtle supernatural curiosity & hunting focus, smooth sine curve)
+      sk.head.rotation.z = dampA(
+        sk.head.rotation.z,
+        Math.sin(elapsed * 1.25) * 0.1 + 0.07 * this.chaseBlend,
+        6
+      );
+      sk.head.rotation.y = dampA(sk.head.rotation.y, Math.sin(elapsed * 0.8) * 0.12, 6);
+      sk.head.rotation.x = dampA(sk.head.rotation.x, 0.05 + 0.06 * this.chaseBlend, 7);
+
+      // Anatomically clean arm drape from T-pose (gentle natural angles prevent shoulder collapse)
+      const armDrape = THREE.MathUtils.lerp(0.42, 0.28, this.chaseBlend);
+      const reachFwd = THREE.MathUtils.lerp(0.24, 0.44, this.chaseBlend);
+      const armFloat = Math.sin(elapsed * 2.1) * 0.055;
+      const armStride = s * 0.08 * speedNorm;
+
+      // Left arm (-X vector: +Z drops down, -Y reaches forward)
+      sk.shoulderL.rotation.z = dampA(sk.shoulderL.rotation.z, armDrape + armFloat * 0.5, 7);
+      sk.shoulderL.rotation.y = dampA(sk.shoulderL.rotation.y, -(reachFwd - armStride), 7);
+      sk.shoulderL.rotation.x = dampA(sk.shoulderL.rotation.x, 0.08 * this.chaseBlend, 7);
+      sk.elbowL.rotation.y = dampA(sk.elbowL.rotation.y, -(0.22 + 0.12 * this.chaseBlend + armFloat), 7);
+
+      // Right arm (+X vector: -Z drops down, +Y reaches forward)
+      sk.shoulderR.rotation.z = dampA(sk.shoulderR.rotation.z, -(armDrape - armFloat * 0.5), 7);
+      sk.shoulderR.rotation.y = dampA(sk.shoulderR.rotation.y, reachFwd + armStride, 7);
+      sk.shoulderR.rotation.x = dampA(sk.shoulderR.rotation.x, 0.08 * this.chaseBlend, 7);
+      sk.elbowR.rotation.y = dampA(sk.elbowR.rotation.y, 0.22 + 0.12 * this.chaseBlend - armFloat, 7);
+
+      // Lower robe / floating legs trail smoothly
+      const legStride = 0.15 * speedNorm + 0.05 * this.chaseBlend;
+      sk.hipL.rotation.x = dampA(sk.hipL.rotation.x, s * legStride - 0.08, 9);
+      sk.hipR.rotation.x = dampA(sk.hipR.rotation.x, -s * legStride - 0.08, 9);
+      sk.kneeL.rotation.x = dampA(sk.kneeL.rotation.x, -(Math.max(0, -c) * 0.18 * speedNorm + 0.08), 9);
+      sk.kneeR.rotation.x = dampA(sk.kneeR.rotation.x, -(Math.max(0, c) * 0.18 * speedNorm + 0.08), 9);
+
+      sk.updateMatrices();
+    } else {
+      this.lLeg.rotation.x = s * 0.55;
+      this.rLeg.rotation.x = -s * 0.55;
+
+      const lungeReach = isChasing ? 1.15 : 0.25;
+      this.lArm.rotation.x = lungeReach - s * 0.35;
+      this.rArm.rotation.x = lungeReach + s * 0.35;
+      this.spine.rotation.x = this.state === 'chase' ? 0.32 : 0.14;
+      this.head.rotation.z = Math.sin(elapsed * 11) * 0.14 + (this.state === 'chase' ? 0.2 : 0);
+      this.head.rotation.y = Math.sin(elapsed * 4.5) * 0.16;
+    }
+
+    this.auraLight.intensity = 1.25 + this.chaseBlend * 1.15;
 
     this.root.position.copy(this.position);
     this.root.rotation.y = this.yaw;
@@ -473,6 +601,7 @@ export class MonsterAI {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.disposables.forEach((d) => d.dispose());
   }
 }

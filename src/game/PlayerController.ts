@@ -36,6 +36,7 @@ export class PlayerController {
   private verticalVel = 0;
   private stepAccum = 0;
   private turnRate = 0;
+  private smoothedTargetSpeed = 0;
   private scaredTimer = 0;
   private readonly radius = 0.36;
 
@@ -62,6 +63,8 @@ export class PlayerController {
     this.isSprinting = false;
     this.isGrounded = true;
     this.verticalVel = 0;
+    this.smoothedTargetSpeed = 0;
+    this.turnRate = 0;
     this.scaredTimer = 0;
     this.rig.root.position.copy(this.position);
     this.rig.root.rotation.y = this.yaw;
@@ -125,18 +128,23 @@ export class PlayerController {
       if (this.battery <= 0) this.flashlightOn = false;
     }
 
-    // Target speed
-    let targetSpeed = 0;
+    // Smooth target speed ramping (scales naturally with analog stick tilt)
+    let rawTargetSpeed = 0;
     if (hasMoveInput) {
-      if (this.isCrouching) targetSpeed = 2.05;
-      else if (this.isSprinting) targetSpeed = 6.2;
-      else targetSpeed = 3.65;
+      const baseSpeed = this.isCrouching ? 2.05 : this.isSprinting ? 6.1 : 3.65;
+      rawTargetSpeed = baseSpeed * (0.45 + 0.55 * analogMag);
     }
+    this.smoothedTargetSpeed = THREE.MathUtils.damp(
+      this.smoothedTargetSpeed,
+      rawTargetSpeed,
+      hasMoveInput ? 9 : 11,
+      dt
+    );
 
-    // Natural acceleration & deceleration
-    const accel = hasMoveInput ? 13 : 16;
-    const targetVx = this._wishDir.x * targetSpeed;
-    const targetVz = this._wishDir.z * targetSpeed;
+    // Natural human momentum: smooth acceleration & weight-settled deceleration
+    const accel = hasMoveInput ? 8.8 : 10.8;
+    const targetVx = hasMoveInput ? this._wishDir.x * this.smoothedTargetSpeed : 0;
+    const targetVz = hasMoveInput ? this._wishDir.z * this.smoothedTargetSpeed : 0;
     this.velocity.x = THREE.MathUtils.damp(this.velocity.x, targetVx, accel, dt);
     this.velocity.z = THREE.MathUtils.damp(this.velocity.z, targetVz, accel, dt);
 
@@ -169,9 +177,9 @@ export class PlayerController {
     const actualVz = (this.position.z - prevZ) / Math.max(dt, 0.0001);
     const speed = Math.hypot(actualVx, actualVz);
 
-    // Character rotation smoothly aligns with movement direction (or camera forward when aiming flashlight)
+    // Smooth human character turning (exponentially damped toward movement or camera aim)
     let targetYaw = this.yaw;
-    if (speed > 0.25) {
+    if (speed > 0.3) {
       targetYaw = Math.atan2(-actualVx, -actualVz);
     } else if (this.flashlightOn) {
       targetYaw = cameraYaw;
@@ -181,9 +189,11 @@ export class PlayerController {
     while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
 
-    const prevYaw = this.yaw;
-    this.yaw += angleDiff * Math.min(1, 12 * dt);
-    this.turnRate = (this.yaw - prevYaw) / Math.max(dt, 0.001);
+    const turnRateLambda = speed > 0.35 ? 8.8 : 5.6;
+    const nextYaw = this.yaw + angleDiff * (1 - Math.exp(-turnRateLambda * dt));
+    const instTurnRate = (nextYaw - this.yaw) / Math.max(dt, 0.001);
+    this.yaw = nextYaw;
+    this.turnRate = THREE.MathUtils.damp(this.turnRate, instTurnRate, 11, dt);
 
     // Determine animation state
     if (!this.isGrounded) {
@@ -192,13 +202,13 @@ export class PlayerController {
       this.animState = 'scared';
     } else if (this.isCrouching) {
       this.animState = speed > 0.25 ? 'sneaking' : 'crouching';
-    } else if (speed > 5.0) {
+    } else if (speed > 4.9) {
       this.animState = 'sprinting';
-    } else if (speed > 3.85) {
+    } else if (speed > 3.8) {
       this.animState = 'running';
-    } else if (speed > 0.25) {
+    } else if (speed > 0.22) {
       this.animState = 'walking';
-    } else if (Math.abs(this.turnRate) > 1.4) {
+    } else if (Math.abs(this.turnRate) > 1.2) {
       this.animState = 'turning';
     } else {
       this.animState = 'idle';
@@ -206,7 +216,7 @@ export class PlayerController {
 
     // Footstep sound trigger synced to stride distance
     if (this.isGrounded && speed > 0.35) {
-      const stride = this.isSprinting ? 1.55 : this.isCrouching ? 0.85 : 1.1;
+      const stride = this.isSprinting ? 1.52 : this.isCrouching ? 0.86 : 1.1;
       this.stepAccum += speed * dt;
       if (this.stepAccum >= stride * 0.5) {
         this.stepAccum = 0;

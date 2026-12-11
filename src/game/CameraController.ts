@@ -10,6 +10,13 @@ export class CameraController {
   private shakeIntensity = 0;
   private initialized = false;
 
+  // Smooth continuous head-bob & FOV state (zero phase jumps!)
+  private bobPhase = 0;
+  private smoothedBobAmp = 0.006;
+  private smoothedBobFreq = 1.8;
+  private smoothedEyeHeight = 1.48;
+  private smoothedFov = 62;
+
   private readonly _pivot = new THREE.Vector3();
   private readonly _idealPos = new THREE.Vector3();
   private readonly _dir = new THREE.Vector3();
@@ -27,6 +34,10 @@ export class CameraController {
   public snapToPlayer(playerPos: THREE.Vector3, playerYaw: number): void {
     this.yaw = playerYaw;
     this.pitch = -0.14;
+    this.smoothedEyeHeight = 1.48;
+    this.smoothedBobAmp = 0.006;
+    this.smoothedBobFreq = 1.8;
+    this.smoothedFov = 62;
     this.smoothedTarget.set(playerPos.x, playerPos.y + 1.45, playerPos.z);
     this.smoothedCamPos.set(
       playerPos.x + Math.sin(this.yaw) * 2.6,
@@ -38,7 +49,7 @@ export class CameraController {
 
   public update(
     dt: number,
-    elapsed: number,
+    _elapsed: number,
     camera: THREE.PerspectiveCamera,
     playerPos: THREE.Vector3,
     playerSpeed: number,
@@ -46,11 +57,26 @@ export class CameraController {
     obstacles: THREE.Object3D[],
     monsterDistance: number
   ): void {
-    const eyeHeight = isCrouching ? 1.05 : 1.48;
-    const bobAmp = playerSpeed > 0.4 ? Math.min(0.055, playerSpeed * 0.0085) : 0.006;
-    const bobFreq = playerSpeed > 4.2 ? 12 : playerSpeed > 0.4 ? 8.2 : 1.8;
-    const bobY = Math.sin(elapsed * bobFreq) * bobAmp;
-    const bobX = Math.cos(elapsed * bobFreq * 0.5) * bobAmp * 0.6;
+    // Continuous smoothed eye height & head-bob integration (never snaps across speed thresholds)
+    const targetEyeHeight = isCrouching ? 1.08 : 1.48;
+    this.smoothedEyeHeight = THREE.MathUtils.damp(this.smoothedEyeHeight, targetEyeHeight, 9, dt);
+
+    const targetBobAmp = playerSpeed > 0.25 ? Math.min(0.048, playerSpeed * 0.0078) : 0.005;
+    const targetBobFreq = 1.8 + Math.min(10.5, playerSpeed * 1.75);
+    this.smoothedBobAmp = THREE.MathUtils.damp(this.smoothedBobAmp, targetBobAmp, 8, dt);
+    this.smoothedBobFreq = THREE.MathUtils.damp(this.smoothedBobFreq, targetBobFreq, 8, dt);
+    this.bobPhase += this.smoothedBobFreq * dt;
+
+    const bobY = Math.sin(this.bobPhase) * this.smoothedBobAmp;
+    const bobX = Math.cos(this.bobPhase * 0.5) * this.smoothedBobAmp * 0.55;
+
+    // Subtle dynamic FOV: narrows slightly when crouching, opens slightly when sprinting
+    const targetFov = isCrouching ? 59.5 : 62 + Math.max(0, playerSpeed - 3.8) * 1.65;
+    this.smoothedFov = THREE.MathUtils.damp(this.smoothedFov, targetFov, 6, dt);
+    if (Math.abs(camera.fov - this.smoothedFov) > 0.02) {
+      camera.fov = this.smoothedFov;
+      camera.updateProjectionMatrix();
+    }
 
     // Over-the-shoulder offset
     const rightX = Math.cos(this.yaw);
@@ -59,7 +85,7 @@ export class CameraController {
 
     this._pivot.set(
       playerPos.x + rightX * shoulderOffset + rightX * bobX,
-      playerPos.y + eyeHeight + bobY,
+      playerPos.y + this.smoothedEyeHeight + bobY,
       playerPos.z + rightZ * shoulderOffset + rightZ * bobX
     );
 
@@ -69,9 +95,9 @@ export class CameraController {
       this.initialized = true;
     }
 
-    this.smoothedTarget.x = THREE.MathUtils.damp(this.smoothedTarget.x, this._pivot.x, 18, dt);
-    this.smoothedTarget.y = THREE.MathUtils.damp(this.smoothedTarget.y, this._pivot.y, 16, dt);
-    this.smoothedTarget.z = THREE.MathUtils.damp(this.smoothedTarget.z, this._pivot.z, 18, dt);
+    this.smoothedTarget.x = THREE.MathUtils.damp(this.smoothedTarget.x, this._pivot.x, 13, dt);
+    this.smoothedTarget.y = THREE.MathUtils.damp(this.smoothedTarget.y, this._pivot.y, 11, dt);
+    this.smoothedTarget.z = THREE.MathUtils.damp(this.smoothedTarget.z, this._pivot.z, 13, dt);
 
     // Ideal camera offset behind over-shoulder pivot
     const dist = 2.65;
@@ -103,9 +129,9 @@ export class CameraController {
 
     if (this._idealPos.y < 0.35) this._idealPos.y = 0.35;
 
-    this.smoothedCamPos.x = THREE.MathUtils.damp(this.smoothedCamPos.x, this._idealPos.x, 18, dt);
-    this.smoothedCamPos.y = THREE.MathUtils.damp(this.smoothedCamPos.y, this._idealPos.y, 18, dt);
-    this.smoothedCamPos.z = THREE.MathUtils.damp(this.smoothedCamPos.z, this._idealPos.z, 18, dt);
+    this.smoothedCamPos.x = THREE.MathUtils.damp(this.smoothedCamPos.x, this._idealPos.x, 14, dt);
+    this.smoothedCamPos.y = THREE.MathUtils.damp(this.smoothedCamPos.y, this._idealPos.y, 14, dt);
+    this.smoothedCamPos.z = THREE.MathUtils.damp(this.smoothedCamPos.z, this._idealPos.z, 14, dt);
 
     // Fear / jumpscare shake decay
     this.shakeIntensity = THREE.MathUtils.damp(this.shakeIntensity, 0, 7, dt);
